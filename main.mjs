@@ -10,10 +10,11 @@ for (const f of readdirSync(inDir)) {
 const rows = JSON.parse(readFileSync(inDir + '/' + inName, 'utf8'));
 
 // Quote exactly when a field holds a comma, quote, LF or CR; double quotes.
+// One regex scan instead of four includes() scans: most fields are clean,
+// and a clean field otherwise pays four full passes before staying bare.
+const NEEDS_QUOTE = /[,"\n\r]/;
 function quote(s) {
-  return (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r'))
-    ? '"' + s.replaceAll('"', '""') + '"'
-    : s;
+  return NEEDS_QUOTE.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s;
 }
 
 // Column registry: full dotted name -> discovery index. Null-prototype maps
@@ -81,16 +82,26 @@ for (let i = 0; i < names.length; i++) colPos[i] = posOf[names[i]];
 
 const nCols = sorted.length;
 const commas = ','.repeat(nCols);
+// Short comma runs cached once: sparse rows ask for the same small gaps
+// over and over, and a lookup beats allocating a fresh slice per cell.
+// Capped at 128 so the cache stays tiny however wide the table gets;
+// longer gaps still slice the full run above.
+const commaRun = [''];
+for (let i = 1, cap = Math.min(nCols, 128); i <= cap; i++) commaRun.push(commas.slice(0, i));
+// Scratch slots for dense rows, reused across rows: allocating and filling
+// a fresh nCols array per row costs O(nCols) even before the join, while
+// resetting only the slots a row touched costs O(cells in that row).
+const line = new Array(nCols).fill('');
 let out = sorted.map(quote).join(',') + '\n';
 for (let r = 0; r < rows.length; r++) {
   const a = starts[r];
   const b = starts[r + 1];
   if (nCols === 0) { out += '\n'; continue; }
   if ((b - a) * 6 >= nCols) {
-    // Dense row: fill a slot per column and join.
-    const line = new Array(nCols).fill('');
+    // Dense row: fill a slot per column and join, then clear the slots.
     for (let j = a; j < b; j++) line[colPos[cellCol[j]]] = cellVal[j];
     out += line.join(',') + '\n';
+    for (let j = a; j < b; j++) line[colPos[cellCol[j]]] = '';
   } else {
     // Sparse row: sort its few cells by column position (insertion sort,
     // in place) and emit runs of commas for the empty columns between.
@@ -109,10 +120,12 @@ for (let r = 0; r < rows.length; r++) {
     }
     let prev = -1;
     for (let j = a; j < b; j++) {
-      out += commas.slice(0, prev < 0 ? cellCol[j] : cellCol[j] - prev) + cellVal[j];
+      const gap = prev < 0 ? cellCol[j] : cellCol[j] - prev;
+      out += (gap <= 128 ? commaRun[gap] : commas.slice(0, gap)) + cellVal[j];
       prev = cellCol[j];
     }
-    out += commas.slice(0, prev < 0 ? nCols - 1 : nCols - 1 - prev) + '\n';
+    const tail = prev < 0 ? nCols - 1 : nCols - 1 - prev;
+    out += (tail <= 128 ? commaRun[tail] : commas.slice(0, tail)) + '\n';
   }
 }
 
